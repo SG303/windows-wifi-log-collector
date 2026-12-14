@@ -1,14 +1,29 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center"><img src="assets/icon.svg" alt="Windows Wifi Log Collector logo" width="160"></p>
+<h1 align="center">Windows Wifi Log Collector</h1>
+<p align="center"><b>One PowerShell script that collects everything needed to troubleshoot Wi-Fi and 802.1X</b></p>
 
-# Windows Wifi Log Collector
+> [!NOTE]
+> Personal project, built with AI coding agents under my supervision. Review the code carefully before you use it.
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Requirements](#requirements)
+- [Usage](#usage)
+- [What is collected](#what-is-collected)
+- [LLM analysis](#llm-analysis)
+- [Windows 11 notes](#windows-11-notes)
+- [Privacy](#privacy)
+- [Output layout](#output-layout)
+- [Status](#status)
+- [License](#license)
+
+## Overview
 
 Single PowerShell script that gathers everything needed to troubleshoot Wi-Fi (and wired 802.1X) problems on a
 Windows host. It follows Microsoft's
 [Data collection for troubleshooting 802.1X authentication issues](https://learn.microsoft.com/en-us/troubleshoot/windows-client/networking/data-collection-for-troubleshooting-802-1x-authentication-issues)
 and adds Wi-Fi specific sources and an automatic first-pass analysis.
-
-> [!NOTE]
-> Personal project, built with AI coding agents under my supervision. Review the code carefully before you use it.
 
 ## Requirements
 
