@@ -1,6 +1,8 @@
 # Lints the PowerShell script with PSScriptAnalyzer (SG303 baseline v1):
 # fails on errors and on syntax that Windows PowerShell 5.1 cannot run;
-# warnings are listed in the log. Make the "lint" job a required check.
+# warnings are listed in the log. Also runs the Pester tests, in "lint" on
+# PowerShell 7 and in "test-windows" on Windows PowerShell 5.1.
+# Make the "lint" job a required check.
 name: CI
 
 on:
@@ -40,3 +42,25 @@ jobs:
           $errors = @($results | Where-Object { $_.Severity -eq 'Error' -or $_.RuleName -eq 'PSUseCompatibleSyntax' })
           "Findings: $(@($results).Count), blocking: $($errors.Count)"
           if ($errors.Count -gt 0) { exit 1 }
+      - name: Pester
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force
+          Import-Module Pester -RequiredVersion 5.7.1
+          Invoke-Pester -Path tests -Output Detailed -CI
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pester (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 5.7.1
+          Invoke-Pester -Path tests -Output Detailed -CI

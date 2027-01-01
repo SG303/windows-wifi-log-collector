@@ -989,6 +989,22 @@ function Invoke-EventLogCollection {
     }
 }
 
+# Remembers names from the structured event data for the redaction. The field names do not depend on the display language.
+function Add-EventIdentifier {
+    param($Record)
+    try {
+        foreach ($n in @(([xml]$Record.ToXml()).SelectNodes("//*[local-name()='Data']"))) {
+            $type = switch -Regex ($n.GetAttribute('Name')) {
+                '^(SSID|ProfileName)$' { 'SSID' }
+                '^(Identity|User|UserName)$' { 'USER' }
+                '^(Domain|DomainName)$' { 'NTDOMAIN' }
+                '^(Name|Description)$' { if ($Record.LogName -like '*NetworkProfile*') { 'SSID' } }
+            }
+            if ($type -and $n.InnerText) { $script:EventIdentifiers["$type|$($n.InnerText)"] = [pscustomobject]@{ Type = $type; Value = $n.InnerText } }
+        }
+    } catch { Write-Verbose "Add-EventIdentifier failed: $_" }
+}
+
 function Invoke-TimelineCollection {
     # Readable, merged timeline of the most relevant logs (CSV) - saves opening many .evtx files.
     Invoke-Step 'Event timeline (merged CSV of Wi-Fi/network relevant events)' {
@@ -1026,6 +1042,9 @@ function Invoke-TimelineCollection {
             ForEach-Object { $events.Add($_) }
         Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Power-Troubleshooter'; Id = 1; StartTime = $since } -MaxEvents 5000 -ErrorAction SilentlyContinue |
             ForEach-Object { $events.Add($_) }
+
+        $script:EventIdentifiers = @{}
+        foreach ($e in $events) { if ($e.LogName -match 'WLAN-AutoConfig|Wired-AutoConfig|NetworkProfile') { Add-EventIdentifier $e } }
 
         $script:Timeline = @($events | Sort-Object TimeCreated | ForEach-Object {
                 $msg = ''
@@ -1643,16 +1662,20 @@ function New-LlmReport {
     $script:LlmReportInfo = ('{0:N0} KB, roughly {1:N0}k tokens' -f ($len / 1KB), ($len / 3.5 / 1000))
 }
 
-# Pseudonymises the report (best effort, regex based): hostnames, users, domains, SSIDs, MACs, GUIDs, known IPs,
-# thumbprints, e-mail addresses and certificate subjects. The mapping is written OUTSIDE the archive.
+# Pseudonymises the report (best effort, regex based). Names are first collected from Windows, the exported profiles, the
+# event data and the labelled lines of the report (English/German labels), then everything is replaced in a single pass,
+# so that the same value always gets the same token. The mapping is written OUTSIDE the archive.
 function New-RedactedReport {
     $text = Get-Content -LiteralPath $script:LlmReportPath -Raw -Encoding UTF8
+    $ignoreCase = [Text.RegularExpressions.RegexOptions]::IgnoreCase
     $map = New-Object System.Collections.Generic.List[object]
     $counters = @{}
     $known = @{}
+    $names = @{}
+    $ntDomains = @{}
     $token = {
         param([string]$Type, [string]$Original)
-        $key = $Type + '|' + $Original.ToLowerInvariant()
+        $key = $Original.ToLowerInvariant().TrimEnd('$')
         if (-not $known.ContainsKey($key)) {
             if (-not $counters.ContainsKey($Type)) { $counters[$Type] = 0 }
             $counters[$Type]++
@@ -1661,17 +1684,45 @@ function New-RedactedReport {
         }
         return $known[$key]
     }
-    $literal = {
+    # registers a name that is replaced wherever it occurs
+    $addName = {
         param([string]$Type, [string]$Value)
-        if (-not $Value -or $Value.Length -lt 3) { return }
-        $tok = & $token $Type $Value
-        $script:__t = [regex]::Replace($script:__t, [regex]::Escape($Value), $tok, [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $v = $Value.Trim().Trim('"').TrimEnd('$')
+        if (-not $v -or $v -match '^(\(?null\)?|n/a|-+|none|unknown|anonymous|system|S-1-[\d-]+|\(.*\)|\.\.\..*)$') { return }
+        if ($Type -eq 'USER') {
+            if ($v -match '^host/(.+)$') { $v = $Matches[1]; $Type = 'HOST' }
+            elseif ($v -match '^([^\\]+)\\([^\\]+)$') { $v = $Matches[2]; & $addName 'NTDOMAIN' $Matches[1] }
+            elseif ($v.Contains('@')) { return }   # e-mail/UPN pattern
+        }
+        if ($Type -eq 'NTDOMAIN') {
+            if ($v -match '^(\.|AzureAD|BUILTIN|VORDEFINIERT|NT[ -]AUTO\S+|NT Service|WORKGROUP)$') { return }
+            if ($v.Contains('.')) { $Type = 'DOMAIN' } else { $ntDomains[$v] = $true }
+        }
+        $names[$v] = $Type
+        [void](& $token $Type $v)
     }
-    $script:__t = $text
 
-    # certificate subjects / DNs first (they contain names), then literals, then patterns
-    $script:__t = [regex]::Replace($script:__t, '(?i)\b(?:CN|OU|DC|O|L|S|C)=[^,|\r\n]+(?:,\s*(?:CN|OU|DC|O|L|S|C)=[^,|\r\n]+)*', { param($m) & $token 'DN' $m.Value.Trim() })
+    # --- labels (case-insensitive; S{1,3} stands for an umlaut because this file is ASCII) ---
+    $ssidLabel = '(?:SSID(?: \d+)?|Profile Name|Profilname)'
+    $userLabel = '(?:Identity|Identit\S{1,3}t|User(?: ?Name)?|Benutzer(?:name)?|Account Name|Kontoname)'
+    $domainLabel = '(?:(?:Account )?Domain(?: Name)?|(?:Konto)?Dom\S{1,3}ne(?:nname)?)'
+    $otherLabel = '(?:Network Adapter|Netzwerkadapter|Interface GUID|Schnittstellen-GUID|Connection (?:Mode|ID)|Verbindungs(?:modus|-ID)|(?:Network |Netzwerk-)SSID|BSS[ -]Typ\w*|BSSID|PHY[ -]Typ\w*|(?:Local|Peer|Lokale)[ -]MAC[ -]\w+|Authenti\w+|Encryption|Verschl\S+|Reason|Ursache|Failure Reason|Fehlerursache|Error|Fehler(?:code)?|EAP[ -][\w -]{1,30}|Issuer|Aussteller|802\.1X [\w]+|Hidden|Ausgeblendet|RSSI)'
+    $label = "(?:$ssidLabel|$userLabel|$domainLabel|$otherLabel)"
+    $nextField = "(?=\s+$label\s*:|\s+\.\.\.\s|\s+\||\s*$)"
+    $noWord = '(?<![\p{L}\p{N}])'
+    $addMatches = {
+        param([string]$Type, [string]$Pattern)
+        foreach ($m in [regex]::Matches($text, "(?im)$Pattern")) { & $addName $Type $m.Groups['v'].Value }
+    }
 
+    # --- words cut by Limit-Text or by shortened event messages cannot be recognised any more: drop them ---
+    $text = [regex]::Replace($text, '[^\r\n]*\r?\n(\[\.\.\. \d+ characters omitted \.\.\.\])\r?\n[^\r\n]*', "`n`$1`n")
+    # (up to the next label if that label shows that the cut value was a network or user name)
+    $cutName = "(?:(?!$noWord$label\s*:)[^\r\n])*\s(?=(?:(?:Network |Netzwerk-)?SSID|$userLabel|BSS[ -]Typ\w*)\s*:)"
+    $text = [regex]::Replace($text, "[^\s|]+ \.\.\. (?:$cutName|\S+ ?)", '... ', $ignoreCase)
+    $text = [regex]::Replace($text, "(?<=\| )\.\.\.(?:$cutName|\S+ ?)", '... ', $ignoreCase)
+
+    # --- collect names ---
     $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
     $domains = New-Object System.Collections.Generic.List[string]
     if ($cs -and $cs.PartOfDomain -and $cs.Domain) { $domains.Add([string]$cs.Domain) }
@@ -1681,45 +1732,148 @@ function New-RedactedReport {
         $labels = $dm.Split('.')
         for ($i = 1; $i -le $labels.Count - 2; $i++) { $domains.Add(($labels[$i..($labels.Count - 1)] -join '.')) }
     }
-    $domains = @($domains | Select-Object -Unique | Sort-Object { $_.Length } -Descending)
-    # hostnames inside these domains first (whole FQDN), then the bare domain
-    foreach ($dm in $domains) {
-        $script:__t = [regex]::Replace($script:__t, ('(?i)\b[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*\.' + [regex]::Escape($dm) + '\b'), { param($m) & $token 'FQDN' $m.Value })
-    }
-    foreach ($dm in $domains) { & $literal 'DOMAIN' $dm }
-    & $literal 'HOST' $env:COMPUTERNAME
-    & $literal 'USER' $env:USERNAME
-    if ($env:USERDOMAIN -and $env:USERDOMAIN -ne $env:COMPUTERNAME) { & $literal 'NTDOMAIN' $env:USERDOMAIN }
+    foreach ($dm in $domains) { & $addName 'DOMAIN' $dm }
+    & $addName 'HOST' $env:COMPUTERNAME
+    if ($env:COMPUTERNAME) { $ntDomains[$env:COMPUTERNAME] = $true }
+    & $addName 'USER' $env:USERNAME
+    if ($env:USERDOMAIN -and $env:USERDOMAIN -ne $env:COMPUTERNAME) { & $addName 'NTDOMAIN' $env:USERDOMAIN }
+    if ($cs -and $cs.UserName -and $cs.UserName -match '([^\\]+)$') { & $addName 'USER' $Matches[1] }   # logged-on user, often not the one running the script
+
     foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $script:Dir.Wireless 'WlanProfiles') -Filter '*.xml' -ErrorAction SilentlyContinue)) {
         try {
             $x = [xml](Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8)
-            foreach ($n in @($x.SelectNodes("//*[local-name()='SSID']/*[local-name()='name']"))) { & $literal 'SSID' $n.InnerText }
-            foreach ($n in @($x.SelectNodes("/*[local-name()='WLANProfile']/*[local-name()='name']"))) { & $literal 'PROFILE' $n.InnerText }
+            foreach ($n in @($x.SelectNodes("//*[local-name()='SSID']/*[local-name()='name']"))) { & $addName 'SSID' $n.InnerText }
+            foreach ($n in @($x.SelectNodes("/*[local-name()='WLANProfile']/*[local-name()='name']"))) { & $addName 'SSID' $n.InnerText }
+            foreach ($n in @($x.SelectNodes("//*[local-name()='AnonymousUserName']"))) { & $addName 'USER' $n.InnerText }
         } catch { Write-CollectorLog "Redaction: profile $($f.Name) not parsed" 'WARN' }
     }
+    # all neighbour scans, the report only contains the last one
+    $nb = Join-Path $script:Dir.Monitor 'wlan_neighbour_aps.log'
+    if (Test-Path -LiteralPath $nb) {
+        foreach ($l in @(Get-Content -LiteralPath $nb -Encoding UTF8)) { if ($l -match '^SSID \d+\s*:\s*(\S.*)$') { & $addName 'SSID' $Matches[1] } }
+    }
+    if ($script:EventIdentifiers) { foreach ($e in $script:EventIdentifiers.Values) { & $addName $e.Type $e.Value } }
 
-    # IPv4: addresses seen in the network dumps, plus RFC1918 192.168/172.16-31 anywhere (version numbers stay untouched)
-    $ipSet = @{}
-    foreach ($f in @((Join-Path $script:Dir.Network 'ipconfig_all.txt'), (Join-Path $script:Dir.Network 'route_print.txt'), (Join-Path $script:Dir.Network 'arp_a.txt'), (Join-Path $script:Dir.Monitor 'ping.csv'))) {
-        if (-not (Test-Path -LiteralPath $f)) { continue }
-        foreach ($m in [regex]::Matches((Get-Content -LiteralPath $f -Raw -Encoding UTF8), '(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d])')) {
-            if ($m.Value -notmatch '^(255\.|0\.|127\.|169\.254\.)') { $ipSet[$m.Value] = $true }
+    & $addMatches 'SSID' '^SSID \d+[ \t]*:[ \t]*(?<v>\S[^\r\n]*)'
+    & $addMatches 'SSID' "$noWord(?!SSID \d)$ssidLabel[ \t]*:[ \t]*(?:`"(?<v>[^`"\r\n]+)`"|(?<v>[^\s`"|][^\r\n]*?)$nextField)"
+    & $addMatches 'SSID' '^Profile "(?<v>[^\r\n]+)"\s*$'
+    $profileEvent = '\| NetworkProfile/[^\r\n]*?\bName:\s*{0}\s+(?:Desc|Description|Beschreibung):\s*{1}\s+(?:Type|Typ):'
+    & $addMatches 'SSID' ($profileEvent -f '(?<v>\S[^\r\n]*?)', '[^\r\n]*?')
+    & $addMatches 'SSID' ($profileEvent -f '[^\r\n]*?', '(?<v>\S[^\r\n]*?)')
+    & $addMatches 'NTDOMAIN' "$noWord$domainLabel[ \t]*:[ \t]*(?<v>[^\s|][^\r\n]*?)$nextField"
+    & $addMatches 'USER' "$noWord$userLabel[ \t]*:[ \t]*(?<v>[^\s|][^\r\n]*?)$nextField"
+    & $addMatches 'USER' '\\Users\\(?!(?:Public|Default|All Users)\b)(?<v>[^\\/:*?"<>|\r\n]+(?=\\)|[^\\/:*?"<>|\s]+)'
+    & $addMatches 'TENANT' 'TenantName[ \t]*:[ \t]*(?<v>\S[^\r\n]*)'
+    & $addMatches 'SITE' '^\s*(?:Site Name|Standortname)[ \t]*:[ \t]*(?<v>\S[^\r\n]*)'
+    & $addMatches 'GPNAME' '^\s*WMI[- ]Filter[ \t]*:[ \t]*(?<v>\S[^\r\n]*)'
+    & $addMatches 'VPN' '^PPP[- ]adapter (?<v>[^\r\n]+?):\s*$'
+    & $addMatches 'DOMAIN' 'DNS[- ]Suffix[ .]*:[ \t]*(?<v>\S+)'
+
+    # DOMAIN\user: everything behind a known domain or host, other prefixes unless they are paths, registry or device IDs
+    $account = '(?<u>(?>[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\$?))(?<!\.(?:exe|dll|sys|md|txt|csv|log))(?![\\\w&])'
+    $noAccount = 'HK\w+|PCI|USB|ROOT|SWD?|SWC|BTH\w*|ACPI|HID|VMBUS|\w+BUS|DISPLAY|BUILTIN|VORDEFINIERT|AUTHORITY|NT-AUTO\w+|AUTORIT\w+|SERVICE|MANAGER|HOST|MACHINE|APPPOOL|Microsoft|Windows|System32|Drivers|Files|\d\d_\w+'
+    foreach ($m in [regex]::Matches($text, "(?im)(?<![\\\p{L}\p{N}_.%:}-])(?<d>[\p{L}\p{N}][\p{L}\p{N}_.-]*)\\$account")) {
+        $d = $m.Groups['d'].Value
+        if (-not $ntDomains.ContainsKey($d)) {
+            if ($d -match "^(?:$noAccount)$") { continue }
+            & $addName 'NTDOMAIN' $d
         }
+        & $addName 'USER' $m.Groups['u'].Value
     }
-    foreach ($ip in ($ipSet.Keys | Sort-Object { $_.Length } -Descending)) {
-        $tok = & $token 'IP' $ip
-        $script:__t = [regex]::Replace($script:__t, ('(?<![\d.])' + [regex]::Escape($ip) + '(?![\d])'), $tok)
-    }
-    $script:__t = [regex]::Replace($script:__t, '(?<![\d.])(?:192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?![\d])', { param($m) & $token 'IP' $m.Value })
 
-    $script:__t = [regex]::Replace($script:__t, '(?i)\b[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}\b', { param($m) & $token 'MAC' (($m.Value.ToLowerInvariant()) -replace '-', ':') })
-    $script:__t = [regex]::Replace($script:__t, '(?i)\{?\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b\}?', { param($m) & $token 'GUID' ($m.Value.Trim('{', '}')) })
-    $script:__t = [regex]::Replace($script:__t, '(?i)\b[0-9a-f]{40}\b', { param($m) & $token 'THUMB' $m.Value })
-    $script:__t = [regex]::Replace($script:__t, '(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b', { param($m) & $token 'EMAIL' $m.Value })
+    # --- lines without usable labels: replaced by position, in their section only. The marks protect finished tokens. ---
+    $markOpen = [string][char]0xE000
+    $markClose = [string][char]0xE001
+    $editSection = {
+        param([string]$Title, [string]$Pattern, [scriptblock]$Edit)
+        $sec = [regex]::Match($text, "(?ms)^## $Title.*?(?=^## |\z)")
+        if (-not $sec.Success) { return $text }
+        $new = [regex]::Replace($sec.Value, $Pattern, [Text.RegularExpressions.MatchEvaluator]$Edit)
+        return $text.Substring(0, $sec.Index) + $new + $text.Substring($sec.Index + $sec.Length)
+    }
+    # applied policies and group memberships: list entries with 8 spaces
+    $text = & $editSection 'Group Policy' '(?m)^ {8}(?! )(?!(?:Default Domain Policy|Local Group Policy|Richtlinien der lokalen Gruppe|Everyone|Jeder|N/A|(?:BUILTIN|VORDEFINIERT|NT[ -]AUTO\S+|NT-AUTHORITY|NT AUTHORITY)\\[^\r\n]*)\s*$)([^\r\n]+?)(?=\s*$)' {
+        param($m) '        ' + $markOpen + (& $token 'GPNAME' $m.Groups[1].Value) + $markClose
+    }
+    # proxy servers and bypass list: [scheme=][*.]host[:port];...
+    $text = & $editSection 'Proxy' '(?m)(?<=^[^:\r\n]+:[ \t]+(?:\S[^\r\n]*[;\s])?)(?<p>(?:\w+=)?(?:\w+://)?(?:\*\.)?)(?<h>[^;:\s<>()=/]+)' {
+        param($m)
+        $h = $m.Groups['h'].Value
+        if ($h -match '^[\d.*]+$') { $type = 'IP' } elseif ($h.Contains('.')) { $type = 'FQDN' } else { $type = 'HOST'; & $addName $type $h }
+        $m.Groups['p'].Value + $markOpen + (& $token $type $h) + $markClose
+    }
+    $text = & $editSection 'Time sync' '(?im)(?<=^(?:Source|Quelle)[ \t]*:[ \t]*)[\p{L}\p{N}_-]+(?=,0x|\s*$)' {
+        param($m) & $addName 'HOST' $m.Value; $markOpen + (& $token 'HOST' $m.Value) + $markClose
+    }
+
+    # --- one regex for everything; at the same position the first alternative wins ---
+    $alt = { param($List) (@($List | Sort-Object { $_.Length } -Descending | ForEach-Object { [regex]::Escape($_) }) -join '|') }
+    # short, numeric or generic names ("AB", "2026", "WLAN") would hit ordinary text: replace them only behind a label or "\"
+    $generic = '^(?:.{1,2}|[\d.,:%-]+|wi-?fi|w?lan|ethernet|ssid|802\.1\S*|internet|network|netzwerk|\S*hotspot|guests?|gast|home|office|public|private|free|user|users|benutzer|admin|administrator|domain|default|test|windows|microsoft|intel|eap|peap|local|host|name|type|typ|status|state|signal|channel|kanal|driver|treiber|service|profile?|policy|group|gruppe|authentication|connection|verbindung|time|ping|wlan-autoconfig|infrastructure|infrastruktur|enabled|disabled|yes|no|ja|nein|up|down|error|fehler|warning|information)$'
+    $weak = @($names.Keys | Where-Object { $_ -match $generic })
+    $strong = @($names.Keys | Where-Object { $_ -notmatch $generic })
+    $phrases = @($strong | Where-Object { $_ -notmatch '^[\w.-]+$' })
+    $words = @($strong | Where-Object { $_ -match '^[\w.-]+$' })
+    # user, host and domain names also inside longer words, network names only as whole words
+    $inside = @($words | Where-Object { $_.Length -ge 5 -and $names[$_] -ne 'SSID' })
+    $wholeEnd = '(?![\p{L}\p{N}])'
+    $dotted = '[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*'
+    $msHost = "(?>$dotted)(?<=(?<![\p{L}\p{N}_-])(?:microsoft\.com|windows\.com|microsoftonline\.com|msftconnecttest\.com|msftncsi\.com))"
+    $fileName = "(?>$dotted)(?<=\.(?:exe|dll|sys|inf|txt|log|csv|etl|evtx|cab|xml|md|ps1|html?|zip|cmd|bat|msc|cpl|mui|cat|dat|tmp|reg|json|ini|cfg|config|drv|efi|bin|svc|aspx))"
+    $octet = '(?:25[0-5]|2[0-4]\d|[01]?\d?\d)'
+    $hex2 = '[0-9a-f]{2}'
+    $dnKey = '(?:CN|OU|DC|O|L|ST|S|C|E|T|G|SN|UID|STREET|SERIALNUMBER|OID\.[\d.]+)='
+    $dnValue = "(?:`"[^`"\r\n]*`"|(?:(?! \(Cert:|\s+$label\s*:)(?:\\[^\r\n]|[^,|\r\n\\]))+(?<!\s))"
+
+    $rules = New-Object System.Collections.Generic.List[string]
+    $rules.Add("$markOpen(?<DONE>[^$markClose]*)$markClose")
+    if ($weak.Count -gt 0) {
+        $rules.Add("(?<=$noWord(?:$ssidLabel|$userLabel|$domainLabel|Name|Desc|Description|Beschreibung|\w*TenantName)[ \t]*:[ \t]*`"?|^Profile `"|[\p{L}\p{N}]\\|DNS[- ]Suffix[ .]*:[ \t]*)(?<NAME>$(& $alt $weak))$wholeEnd")
+    }
+    if ($phrases.Count -gt 0) { $rules.Add("(?<![\p{L}\p{N}])(?<NAME>$(& $alt $phrases))$wholeEnd") }
+    $rules.Add("$noWord(?<DN>$dnKey$dnValue(?:,\s*$dnKey$dnValue)*)")
+    $rules.Add("$noWord(?<URL>[a-z]{2,10}://(?!$msHost)[^\s`"'|<>]+)")
+    $rules.Add('(?<![\\\w:])(?<UNC>\\\\(?![?.]\\)[^\s"''|\\]+(?:\\[^\s"''|]*)?)')
+    $rules.Add("(?<EMAIL>[\p{L}\p{N}._%+'-]+@$dotted)")
+    $rules.Add('\b(?<SID>S-1-(?:5-21|12-1)(?:-\d+){3,5})\b')
+    $rules.Add("\{?\b(?<GUID>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b\}?")
+    $rules.Add("\b(?<THUMB>[0-9a-f]{64}|[0-9a-f]{40}|(?:$hex2 ){19}$hex2)\b")
+    $rules.Add("\b(?<DUID>(?:$hex2-){7,}$hex2)\b")
+    # 12 digits that are a date and time (yyyyMMddHHmm) are no MAC address
+    $rules.Add("\b(?:0x)?(?<MAC>$hex2([:-])$hex2(?:\1$hex2){4}|[0-9a-f]{4}([.-])[0-9a-f]{4}\2[0-9a-f]{4}|(?!20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d)[0-9a-f]{12})\b")
+    $rules.Add("(?<!\w)(?<IP6>(?=[0-9a-f:]*::|(?:[0-9a-f]{1,4}:){7})(?:[0-9a-f:]*:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f:]+(?<=[0-9a-f]|::)))(?!\w)")
+    $rules.Add('\b(?<HEXIP>0x[0-9a-f]{8})(?=\s*\([^()\r\n]*\bIP\b)')
+    # four numbers behind "version"/"driver" are a version, everywhere else an address
+    $rules.Add("(?<!\d|\d\.)(?<!(?:version\w*|driver|treiber)[ \t]*[:=]?[ \t]*|\bv|older than 2 years \([^()\r\n]*)(?!(?:0|127|255)\.|169\.254\.)(?<IP>$octet(?:\.$octet){3})(?!\d|\.\d)")
+    $rules.Add("(?<![\p{L}\p{N}_-]|[\p{L}\p{N}_-]\.)(?!(?:Microsoft|System|Windows)\.)(?!$msHost)(?!$fileName)(?<FQDN>(?:[\p{L}\p{N}_-]+\.)+(?-i:[a-z]{2,24}|[A-Z]{2,24}|xn--[a-z0-9-]+))(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}])")
+    if ($inside.Count -gt 0) { $rules.Add("(?<NAME>$(& $alt $inside))") }
+    if ($words.Count -gt 0) { $rules.Add("$noWord(?<NAME>$(& $alt $words))$wholeEnd") }
+    $rules.Add('(?<![\p{L}\p{N}_$-])(?<HOST>[\p{L}\p{N}][\p{L}\p{N}_-]+)(?=\$(?![\p{L}\p{N}_]))')   # machine account
+    $types = 'DONE', 'NAME', 'DN', 'URL', 'UNC', 'EMAIL', 'SID', 'GUID', 'THUMB', 'DUID', 'MAC', 'IP6', 'HEXIP', 'IP', 'FQDN', 'HOST'
+
+    $redactedText = [regex]::Replace($text, ('(?m)(?:' + ($rules -join '|') + ')'), [Text.RegularExpressions.MatchEvaluator] {
+            param($m)
+            foreach ($type in $types) { if ($m.Groups[$type].Success) { break } }
+            $v = $m.Groups[$type].Value
+            switch ($type) {
+                'DONE' { return $v }
+                'NAME' { return (& $token 'NAME' $v) }   # always known already, keeps its own type
+                'DN' { $v = $v.Trim() -replace ',\s+', ',' }
+                'THUMB' { $v = $v -replace ' ', '' }
+                'MAC' { $v = ($v.ToLowerInvariant() -replace '[^0-9a-f]', '') -replace '(..)(?!$)', '$1:' }
+                'HEXIP' { $type = 'IP'; $v = (@(2, 4, 6, 8 | ForEach-Object { [Convert]::ToInt32($v.Substring($_, 2), 16) }) -join '.') }
+                'IP6' {
+                    $ip = $null
+                    if (-not [Net.IPAddress]::TryParse($v, [ref]$ip)) { return $m.Value }
+                    $v = $ip.ToString()
+                    if ($v -in '::', '::1', 'fe80::', 'ff00::') { return $m.Value }
+                }
+            }
+            return (& $token $type $v)
+        }, $ignoreCase)
 
     $redacted = Join-Path $script:Dir.Llm 'llm_report.redacted.md'
-    $script:__t | Out-File -FilePath $redacted -Encoding utf8
-    $script:__t = $null
+    $redactedText | Out-File -FilePath $redacted -Encoding utf8
     $script:RedactedPath = $redacted
     # the mapping must not end up in the archive (it would undo the redaction)
     $script:RedactionMapPath = Join-Path $OutputPath ($script:RunName + '_redaction_map.csv')

@@ -81,10 +81,21 @@ event excerpts around every failure, signal/BSSID/link/ping data, driver and ada
 GPO and the Wi-Fi related lines of the decoded ETW trace (`tracerpt`). Size budget: `-LlmReportMaxKB` (default 300 KB,
 ~85k tokens), least important sections are shortened first.
 
-`08_LLM\llm_report.redacted.md` is a pseudonymised copy (host, user, domains, SSIDs, MACs, GUIDs, known IPs, thumbprints,
-e-mail addresses, certificate subjects). The mapping `<run>_redaction_map.csv` is written **next to** the archive, never
-into it. Redaction is regex based and best effort: review the file before uploading it to any external service and
-check your company policy first. Skip with `-NoLlmReport`, skip trace decoding with `-NoTraceConvert`.
+`08_LLM\llm_report.redacted.md` is a pseudonymised copy. The same value always gets the same token (`USER-1`, `IP-2`, ...),
+so connections stay visible:
+
+- **Replaced:** computer, user and domain names (also of other users), e-mail addresses/UPNs, SIDs, SSIDs including
+  neighbouring networks, IPv4/IPv6 and MAC addresses in all usual notations, GUIDs, host names and URLs, proxy, time
+  source, tenant, AD site, applied GPO and group names, certificate subjects and thumbprints.
+- **Still readable:** timestamps, error codes, versions, netmasks, loopback/APIPA addresses, Microsoft host names and
+  built-in accounts. Four numbers such as `23.60.1.2` only count as a version directly after "version" or "driver",
+  everywhere else they are replaced like an IP address.
+- **Not recognised:** names in free text without a label, e.g. a renamed network adapter. Labels are known in English and
+  German; names in Wi-Fi events are also read from the language-independent event data.
+
+The mapping `<run>_redaction_map.csv` is written **next to** the archive, never into it. The archive itself is **not**
+pseudonymised. Redaction is regex based and best effort: review the file before uploading it to any external service
+and check your company policy first. Skip with `-NoLlmReport`, skip trace decoding with `-NoTraceConvert`.
 
 ## Windows 11 notes
 
